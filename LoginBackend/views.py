@@ -12,8 +12,24 @@ from rest_framework import status
 from django.db import transaction
 from datetime import datetime
 import json
+import logging
 
 from .models import CustomUser, UserLoginLog, UserRegistrationRequest
+
+logger = logging.getLogger(__name__)
+
+# Helper to safely obtain department display
+def _safe_department_display(user):
+    try:
+        if hasattr(user, 'get_department_display_name'):
+            return user.get_department_display_name()
+        # Fallbacks
+        if hasattr(user, 'get_department_display'):
+            return user.get_department_display()
+        return getattr(user, 'department', '') or ''
+    except Exception:
+        logger.debug("Failed to get department display for user %s", user.pk)
+        return ''
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
@@ -22,25 +38,28 @@ def admin_login(request):
     Admin login endpoint - only allows superuser/admin access
     """
     try:
-        data = json.loads(request.body)
+        data = request.data if hasattr(request, 'data') else json.loads(request.body or '{}')
         username = data.get('username')
         password = data.get('password')
-        
         if not username or not password:
-            return Response({
-                'error': 'Username and password are required'
-            }, status=status.HTTP_400_BAD_REQUEST)
-        
-        # Authenticate user
+            return Response({'error': 'Username and password are required'}, status=status.HTTP_400_BAD_REQUEST)
         user = authenticate(request, username=username, password=password)
-        
         if user is not None:
-            # Check if user is admin/superuser
             if user.is_superuser or user.is_staff:
                 login(request, user)
+                try:
+                    UserLoginLog.objects.create(
+                        user=user,
+                        ip_address=request.META.get('REMOTE_ADDR') or '',
+                        user_agent=request.META.get('HTTP_USER_AGENT', '')[:512],
+                        login_successful=True
+                    )
+                except Exception:
+                    logger.exception("Failed to record admin login for user %s", user.pk)
                 return Response({
                     'success': True,
-                    'message': 'Login successful',
+                    'message': 'Admin login successful',
+                    'user_type': 'admin',
                     'user': {
                         'id': user.id,
                         'username': user.username,
@@ -49,25 +68,98 @@ def admin_login(request):
                         'is_staff': user.is_staff,
                         'first_name': user.first_name,
                         'last_name': user.last_name,
-                    }
+                        'full_name': user.get_full_name(),
+                        'department': _safe_department_display(user),
+                        'position': getattr(user, 'position', ''),
+                    },
+                    'welcome_message': f'Welcome back, {user.first_name or user.username}! You have admin privileges.'
                 }, status=status.HTTP_200_OK)
             else:
-                return Response({
-                    'error': 'Access denied. Admin privileges required.'
-                }, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Access denied. Admin privileges required.'},
+                                status=status.HTTP_403_FORBIDDEN)
         else:
-            return Response({
-                'error': 'Invalid username or password'
-            }, status=status.HTTP_401_UNAUTHORIZED)
-            
+            return Response({'error': 'Invalid username or password'}, status=status.HTTP_401_UNAUTHORIZED)
     except json.JSONDecodeError:
-        return Response({
-            'error': 'Invalid JSON data'
-        }, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'error': 'Invalid JSON data'}, status=status.HTTP_400_BAD_REQUEST)
+    except Exception:
+        logger.exception("Unhandled exception during admin_login for username=%s", locals().get('username'))
+        return Response({'error': 'An error occurred during login'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def user_login(request):
+    """
+    Regular user login endpoint - allows all authenticated users
+    """
+    try:
+        # Use DRF-parsed data instead of manual json.loads to avoid decode issues
+        data = request.data if hasattr(request, 'data') else json.loads(request.body or '{}')
+        username = data.get('username')
+        password = data.get('password')
+        
+        if not username or not password:
+            return Response({'error': 'Username and password are required'}, status=status.HTTP_400_BAD_REQUEST)
+        
+        user = authenticate(request, username=username, password=password)
+        
+        if user is not None:
+            if user.is_active:
+                login(request, user)
+                # Log successful login defensively
+                try:
+                    UserLoginLog.objects.create(
+                        user=user,
+                        ip_address=request.META.get('REMOTE_ADDR') or '',
+                        user_agent=request.META.get('HTTP_USER_AGENT', '')[:512],
+                        login_successful=True
+                    )
+                except Exception:
+                    logger.exception("Failed to record successful login for user %s", user.pk)
+                
+                user_type = 'admin' if (user.is_superuser or user.is_staff) else 'user'
+                return Response({
+                    'success': True,
+                    'message': 'Login successful',
+                    'user_type': user_type,
+                    'user': {
+                        'id': user.id,
+                        'username': user.username,
+                        'email': user.email,
+                        'is_superuser': user.is_superuser,
+                        'is_staff': user.is_staff,
+                        'first_name': user.first_name,
+                        'last_name': user.last_name,
+                        'full_name': user.get_full_name(),
+                        'employee_number': getattr(user, 'employee_number', ''),
+                        'department': _safe_department_display(user),
+                        'position': getattr(user, 'position', ''),
+                        'phone_number': getattr(user, 'phone_number', ''),
+                    },
+                    'welcome_message': f'Welcome, {user.first_name or user.username}!'
+                }, status=status.HTTP_200_OK)
+            else:
+                return Response({'error': 'Your account has been deactivated. Please contact an administrator.'},
+                                status=status.HTTP_403_FORBIDDEN)
+        else:
+            # Failed login attempt
+            try:
+                failed_user = CustomUser.objects.filter(username=username).first()
+                if failed_user:
+                    UserLoginLog.objects.create(
+                        user=failed_user,
+                        ip_address=request.META.get('REMOTE_ADDR') or '',
+                        user_agent=request.META.get('HTTP_USER_AGENT', '')[:512],
+                        login_successful=False
+                    )
+            except Exception:
+                logger.exception("Failed to record failed login for username %s", username)
+            return Response({'error': 'Invalid username or password'}, status=status.HTTP_401_UNAUTHORIZED)
+    except json.JSONDecodeError:
+        return Response({'error': 'Invalid JSON data'}, status=status.HTTP_400_BAD_REQUEST)
     except Exception as e:
-        return Response({
-            'error': 'An error occurred during login'
-        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        # Log full traceback so root cause of 500 can be seen in logs
+        logger.exception("Unhandled exception during user_login for username=%s", locals().get('username'))
+        return Response({'error': 'An error occurred during login'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -124,7 +216,7 @@ def create_user(request):
         }, status=status.HTTP_403_FORBIDDEN)
     
     try:
-        data = json.loads(request.body)
+        data = request.data if hasattr(request, 'data') else json.loads(request.body or '{}')
         
         # Required fields
         username = data.get('username')
@@ -228,13 +320,12 @@ def create_user(request):
                 'last_name': user.last_name,
                 'full_name': user.get_full_name(),
                 'employee_number': user.employee_number,
-                'department': user.get_department_display_name(),
+                'department': _safe_department_display(user),
                 'position': user.position,
                 'is_staff': user.is_staff,
                 'is_superuser': user.is_superuser,
             }
         }, status=status.HTTP_201_CREATED)
-        
     except json.JSONDecodeError:
         return Response({
             'error': 'Invalid JSON data'
@@ -268,7 +359,7 @@ def list_users(request):
                 'last_name': user.last_name,
                 'full_name': user.get_full_name(),
                 'employee_number': user.employee_number,
-                'department': user.get_department_display_name(),
+                'department': _safe_department_display(user),
                 'position': user.position,
                 'phone_number': user.phone_number,
                 'is_staff': user.is_staff,
@@ -281,6 +372,63 @@ def list_users(request):
         return Response({
             'success': True,
             'users': users_data
+        }, status=status.HTTP_200_OK)
+        
+    except Exception as e:
+        return Response({
+            'error': f'An error occurred: {str(e)}'
+        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def user_dashboard(request):
+    """
+    User dashboard endpoint - returns user info and dashboard data
+    """
+    try:
+        user = request.user
+        
+        # Get user's recent login logs
+        recent_logins = UserLoginLog.objects.filter(
+            user=user,
+            login_successful=True
+        ).order_by('-login_time')[:5]
+        
+        login_history = []
+        for log in recent_logins:
+            login_history.append({
+                'login_time': log.login_time,
+                'ip_address': log.ip_address,
+            })
+        
+        # Dashboard stats for user
+        total_logins = UserLoginLog.objects.filter(user=user, login_successful=True).count()
+        
+        return Response({
+            'success': True,
+            'welcome_message': f'Welcome to your dashboard, {user.first_name or user.username}!',
+            'user': {
+                'id': user.id,
+                'username': user.username,
+                'email': user.email,
+                'first_name': user.first_name,
+                'last_name': user.last_name,
+                'full_name': user.get_full_name(),
+                'employee_number': getattr(user, 'employee_number', ''),
+                'department': _safe_department_display(user),
+                'position': getattr(user, 'position', ''),
+                'phone_number': getattr(user, 'phone_number', ''),
+                'date_joined': user.date_joined,
+                'last_login': user.last_login,
+                'is_staff': user.is_staff,
+                'is_superuser': user.is_superuser,
+            },
+            'dashboard_stats': {
+                'total_logins': total_logins,
+                'account_created': user.date_joined,
+                'last_login': user.last_login,
+            },
+            'recent_logins': login_history
         }, status=status.HTTP_200_OK)
         
     except Exception as e:
